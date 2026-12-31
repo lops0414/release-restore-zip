@@ -1,0 +1,147 @@
+name: 'release-restore-zip'
+inputs:
+  release_tag:
+    required: true
+  zip_name:
+    required: true
+  unzip:
+    required: false
+    default: 'false'
+  output_dir:
+    required: false
+    default: '.'
+  github_token:
+    required: true
+  repository:
+    required: false
+    default: ''
+outputs:
+  status:
+    description: "1=success, 0=failure"
+    value: ${{ steps.status.outputs.status }}
+
+runs:
+  using: composite
+  steps:
+    - name: Create output directory
+      id: create_dir
+      if: ${{ !cancelled() }}
+      shell: bash
+      env:
+        OUTPUT_DIR: ${{ inputs.output_dir }}
+      run: |
+        set -euo pipefail
+        dir="${OUTPUT_DIR:-.}"
+        mkdir -p "$dir"
+
+    - name: Check asset exists
+      id: check_asset
+      if: ${{ !cancelled() && !contains(steps.*.outcome, 'failure') && !contains(steps.*.outcome, 'cancelled') }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        RELEASE_TAG: ${{ inputs.release_tag }}
+        ZIP_NAME: ${{ inputs.zip_name }}
+        REPO: ${{ inputs.repository || github.repository }}
+      run: |
+        set -euo pipefail
+        if ! assets_json=$(gh release view "$RELEASE_TAG" -R "$REPO" --json assets 2>&1); then
+          echo "::error::Failed to view release '$RELEASE_TAG' in '$REPO': $assets_json"
+          exit 1
+        fi
+        exact_count=$(printf '%s\n' "$assets_json" | jq -r --arg name "$ZIP_NAME" '[.assets[].name | select(. == $name)] | length')
+        part_count=$(printf '%s\n' "$assets_json" | jq -r --arg name "$ZIP_NAME" '[.assets[].name | select(startswith($name + ".part-"))] | length')
+        if [ "$exact_count" -gt 0 ] && [ "$part_count" -gt 0 ]; then
+          echo "::error::Conflicting assets found (both single file and split parts): $ZIP_NAME"
+          exit 1
+        elif [ "$exact_count" -gt 0 ]; then
+          echo "mode=single" >> "$GITHUB_OUTPUT"
+        elif [ "$part_count" -gt 0 ]; then
+          echo "mode=split" >> "$GITHUB_OUTPUT"
+        else
+          echo "::error::Asset not found: $ZIP_NAME"
+          exit 1
+        fi
+
+    - name: Download assets
+      id: download
+      if: ${{ !cancelled() && !contains(steps.*.outcome, 'failure') && !contains(steps.*.outcome, 'cancelled') }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        RELEASE_TAG: ${{ inputs.release_tag }}
+        ZIP_NAME: ${{ inputs.zip_name }}
+        OUTPUT_DIR: ${{ inputs.output_dir }}
+        REPO: ${{ inputs.repository || github.repository }}
+        MODE: ${{ steps.check_asset.outputs.mode }}
+      run: |
+        set -euo pipefail
+        dir="${OUTPUT_DIR:-.}"
+        if [ "$MODE" = "split" ]; then
+          rm -f "${dir%/}/${ZIP_NAME}.part-"*
+          pattern="${ZIP_NAME}.part-*"
+        else
+          pattern="${ZIP_NAME}"
+        fi
+        for attempt in 1 2 3; do
+          if gh release download "$RELEASE_TAG" -R "$REPO" -p "$pattern" --clobber -D "$dir"; then
+            exit 0
+          fi
+          if [ "$attempt" -lt 3 ]; then
+            sleep $((attempt * 3))
+          fi
+        done
+        echo "::error::Failed to download asset after 3 attempts: $pattern"
+        exit 1
+
+    - name: Merge split parts if exist
+      id: merge
+      if: ${{ !cancelled() && !contains(steps.*.outcome, 'failure') && !contains(steps.*.outcome, 'cancelled') && steps.check_asset.outputs.mode == 'split' }}
+      shell: bash
+      env:
+        ZIP_NAME: ${{ inputs.zip_name }}
+        OUTPUT_DIR: ${{ inputs.output_dir }}
+      run: |
+        set -euo pipefail
+        export LC_ALL=C
+        shopt -s nullglob
+        dir="${OUTPUT_DIR:-.}"
+        zip_path="${dir%/}/${ZIP_NAME}"
+        parts=("${zip_path}.part-"*)
+        if [ "${#parts[@]}" -eq 0 ]; then
+          echo "::error::No split parts found for: $ZIP_NAME"
+          exit 1
+        fi
+        tmp_zip="${zip_path}.tmp.$$"
+        trap 'rm -f "$tmp_zip"' EXIT
+        cat "${parts[@]}" > "$tmp_zip"
+        mv -f "$tmp_zip" "$zip_path"
+        rm -f "${parts[@]}"
+
+    - name: Unzip if enabled
+      id: unzip
+      if: ${{ !cancelled() && !contains(steps.*.outcome, 'failure') && !contains(steps.*.outcome, 'cancelled') && inputs.unzip == 'true' }}
+      shell: bash
+      env:
+        ZIP_NAME: ${{ inputs.zip_name }}
+        OUTPUT_DIR: ${{ inputs.output_dir }}
+      run: |
+        set -euo pipefail
+        dir="${OUTPUT_DIR:-.}"
+        zip_path="${dir%/}/${ZIP_NAME}"
+        if [ ! -f "$zip_path" ]; then
+          echo "::error::Zip file missing before unzip: $zip_path"
+          exit 1
+        fi
+        unzip -oq "$zip_path" -d "$dir"
+
+    - name: Set status
+      id: status
+      if: ${{ always() }}
+      shell: bash
+      run: |
+        if [ "${{ !cancelled() && contains(steps.*.outcome, 'success') && !contains(steps.*.outcome, 'failure') && !contains(steps.*.outcome, 'cancelled') }}" = "true" ]; then
+          echo "status=1" >> "$GITHUB_OUTPUT"
+        else
+          echo "status=0" >> "$GITHUB_OUTPUT"
+        fi
